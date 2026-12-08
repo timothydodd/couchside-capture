@@ -7,7 +7,7 @@ COPY . .
 ARG TARGETOS TARGETARCH VERSION=dev
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o /out/capture ./cmd/capture
 
-FROM alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 # Chromium draws the page, ffmpeg encodes it. The fonts are for pages that
 # don't bring their own.
 RUN apk add --no-cache chromium ffmpeg font-noto font-noto-emoji ca-certificates tzdata \
