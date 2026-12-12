@@ -3,7 +3,6 @@ package capture
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"image/jpeg"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/chromedp/cdproto/browser"
+	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/emulation"
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/chromedp"
@@ -81,18 +81,19 @@ func (b *Browser) Open(ctx context.Context) error {
 		}
 	}))
 	all := func() { kill(); cancelTab(); cancel() }
-	chromedp.ListenTarget(tab, b.onEvent(tab))
-	// The first Run ties Chromium's life to the context it's given, so it can't
+	// The first call ties Chromium's life to the context it's given, so it can't
 	// have a deadline of its own: running out of time kills Chromium instead,
 	// which fails whatever step is waiting on it.
 	loadCtx, done := context.WithTimeout(ctx, openTimeout)
 	defer done()
 	inTime := context.AfterFunc(loadCtx, kill)
-	err := chromedp.Run(tab,
-		emulation.SetDeviceMetricsOverride(int64(b.cfg.Width), int64(b.cfg.Height), 1, false),
-		chromedp.Navigate(b.cfg.URL),
-		chromedp.WaitReady("body"),
-	)
+	err := chromedp.Listen(tab, b.onEvent(tab))
+	if err == nil {
+		err = b.pinViewport(tab)
+	}
+	if err == nil {
+		err = chromedp.Do(tab, chromedp.Navigate(b.cfg.URL), chromedp.WaitReady("body"))
+	}
 	if err == nil {
 		err = b.fitViewport(tab)
 	}
@@ -114,14 +115,49 @@ func (b *Browser) Open(ctx context.Context) error {
 	return nil
 }
 
+// pinViewport tells the page its viewport is the picture size.
+func (b *Browser) pinViewport(tab context.Context) error {
+	_, err := chromedp.Call(tab, emulation.SetDeviceMetricsOverride, emulation.SetDeviceMetricsOverrideParams{
+		Width: int64(b.cfg.Width), Height: int64(b.cfg.Height), DeviceScaleFactor: 1})
+	return err
+}
+
+// growWindow makes the browser's window bigger (or smaller) by w and h.
+func growWindow(tab context.Context, w, h int) error {
+	win, err := chromedp.Call(tab, browser.GetWindowForTarget, browser.GetWindowForTargetParams{})
+	if err != nil {
+		return err
+	}
+	if win.Bounds == nil {
+		return errors.New("the window has no bounds")
+	}
+	_, err = chromedp.Call(tab, browser.SetWindowBounds, browser.SetWindowBoundsParams{WindowID: win.WindowID,
+		Bounds: &browser.Bounds{Width: win.Bounds.Width + int64(w), Height: win.Bounds.Height + int64(h)}})
+	return err
+}
+
+// startScreencast asks for a JPEG of the tab on every repaint.
+func (b *Browser) startScreencast(tab context.Context, quality int) error {
+	q := int64(quality)
+	_, err := chromedp.Call(tab, page.StartScreencast, page.StartScreencastParams{
+		Format: page.StartScreencastFormatJpeg, Quality: &q,
+		MaxWidth: int64(b.cfg.Width), MaxHeight: int64(b.cfg.Height), EveryNthFrame: 1})
+	return err
+}
+
+func stopScreencast(tab context.Context) error {
+	_, err := chromedp.Call(tab, page.StopScreencast, cdp.Empty{})
+	return err
+}
+
 // fitViewport makes the page's viewport exactly the picture size. Some
 // Chromium builds (Alpine's, in headless mode) count window decoration in
 // --window-size, leaving the page shorter than asked, and the screencast
 // then hands over frames of the wrong shape.
 func (b *Browser) fitViewport(tab context.Context) error {
 	measure := func() (w, h int, err error) {
-		var dims []int
-		if err := chromedp.Run(tab, chromedp.Evaluate(`[window.innerWidth, window.innerHeight]`, &dims)); err != nil {
+		dims, err := chromedp.Run(tab, chromedp.Evaluate[[]int](`[window.innerWidth, window.innerHeight]`))
+		if err != nil {
 			return 0, 0, err
 		}
 		if len(dims) != 2 {
@@ -137,16 +173,7 @@ func (b *Browser) fitViewport(tab context.Context) error {
 		return nil
 	}
 	// Grow (or shrink) the window by the difference, then look again.
-	err = chromedp.Run(tab, chromedp.ActionFunc(func(ctx context.Context) error {
-		id, bounds, err := browser.GetWindowForTarget().Do(ctx)
-		if err != nil {
-			return err
-		}
-		return browser.SetWindowBounds(id, &browser.Bounds{
-			Width:  bounds.Width + int64(b.cfg.Width-w),
-			Height: bounds.Height + int64(b.cfg.Height-h),
-		}).Do(ctx)
-	}))
+	err = growWindow(tab, b.cfg.Width-w, b.cfg.Height-h)
 	if err != nil {
 		return fmt.Errorf("resize window: %w", err)
 	}
@@ -184,21 +211,12 @@ func (b *Browser) fitFrames(tab context.Context) error {
 		}
 		slog.Info("frames aren't the picture size; growing the window", "frame", fmt.Sprintf("%dx%d", w, h),
 			"wanted", fmt.Sprintf("%dx%d", b.cfg.Width, b.cfg.Height))
-		err = chromedp.Run(tab, chromedp.ActionFunc(func(ctx context.Context) error {
-			id, bounds, err := browser.GetWindowForTarget().Do(ctx)
-			if err != nil {
-				return err
-			}
-			return browser.SetWindowBounds(id, &browser.Bounds{
-				Width:  bounds.Width + int64(b.cfg.Width-w),
-				Height: bounds.Height + int64(b.cfg.Height-h),
-			}).Do(ctx)
-		}))
+		err = growWindow(tab, b.cfg.Width-w, b.cfg.Height-h)
 		if err != nil {
 			return fmt.Errorf("resize window: %w", err)
 		}
 		// The window grew, so the viewport may have too: pin it back.
-		if err := chromedp.Run(tab, emulation.SetDeviceMetricsOverride(int64(b.cfg.Width), int64(b.cfg.Height), 1, false)); err != nil {
+		if err := b.pinViewport(tab); err != nil {
 			return err
 		}
 		time.Sleep(300 * time.Millisecond)
@@ -211,11 +229,10 @@ func (b *Browser) fitFrames(tab context.Context) error {
 // reports its size.
 func (b *Browser) sampleFrame(tab context.Context) (w, h int, err error) {
 	b.latest.Store(nil)
-	if err := chromedp.Run(tab, page.StartScreencast().WithFormat(page.ScreencastFormatJpeg).WithQuality(50).
-		WithMaxWidth(int64(b.cfg.Width)).WithMaxHeight(int64(b.cfg.Height)).WithEveryNthFrame(1)); err != nil {
+	if err := b.startScreencast(tab, 50); err != nil {
 		return 0, 0, err
 	}
-	defer func() { _ = chromedp.Run(tab, page.StopScreencast()) }()
+	defer func() { _ = stopScreencast(tab) }()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if f := b.latest.Load(); f != nil {
@@ -226,20 +243,20 @@ func (b *Browser) sampleFrame(tab context.Context) (w, h int, err error) {
 			return cfg.Width, cfg.Height, nil
 		}
 		// A still page paints nothing: nudge it.
-		_ = chromedp.Run(tab, chromedp.Evaluate(`window.dispatchEvent(new Event('resize'))`, nil))
+		_ = chromedp.Do(tab, chromedp.Evaluate[chromedp.Void](`window.dispatchEvent(new Event('resize'))`))
 		time.Sleep(100 * time.Millisecond)
 	}
 	return 0, 0, errors.New("no frame arrived")
 }
 
-// runWithin runs actions on an open tab, giving up after limit or when ctx
-// ends. Chromium sometimes never answers a command, and chromedp.Run alone
-// would wait for it forever.
-func runWithin(ctx, tab context.Context, limit time.Duration, actions ...chromedp.Action) error {
+// runWithin runs do on an open tab, giving up after limit or when ctx ends.
+// Chromium sometimes never answers a command, and chromedp alone would wait
+// for it forever.
+func runWithin(ctx, tab context.Context, limit time.Duration, do func(tab context.Context) error) error {
 	runCtx, cancel := context.WithTimeout(tab, limit)
 	defer cancel()
 	defer context.AfterFunc(ctx, cancel)()
-	return chromedp.Run(runCtx, actions...)
+	return do(runCtx)
 }
 
 func (b *Browser) onEvent(tab context.Context) func(any) {
@@ -248,14 +265,12 @@ func (b *Browser) onEvent(tab context.Context) func(any) {
 		if !ok {
 			return
 		}
-		data, err := base64.StdEncoding.DecodeString(f.Data)
-		if err != nil {
-			return
-		}
-		b.latest.Store(&data)
+		b.latest.Store(&f.Data)
 		b.frames.Add(1)
 		// Chromium sends the next frame only once this one is acknowledged.
-		go func() { _ = chromedp.Run(tab, page.ScreencastFrameAck(f.SessionID)) }()
+		go func() {
+			_, _ = chromedp.Call(tab, page.ScreencastFrameAck, page.ScreencastFrameAckParams{SessionID: f.SessionID})
+		}()
 	}
 }
 
@@ -320,7 +335,9 @@ func (b *Browser) Wake(ctx context.Context) error {
 	b.frozen = false
 	if asleep := time.Since(b.sleptAt); asleep > b.cfg.Reload {
 		slog.Info("page was asleep a while: reloading", "asleep", asleep.Round(time.Second))
-		if err := runWithin(ctx, b.tab, openTimeout, chromedp.Reload(), chromedp.WaitReady("body")); err != nil {
+		if err := runWithin(ctx, b.tab, openTimeout, func(tab context.Context) error {
+			return chromedp.Do(tab, chromedp.Reload(), chromedp.WaitReady("body"))
+		}); err != nil {
 			return fmt.Errorf("reload: %w", err)
 		}
 	}
@@ -345,9 +362,9 @@ func (b *Browser) StartCapture() error {
 	}
 	b.frames.Store(0)
 	b.latest.Store(nil)
-	return runWithin(context.Background(), b.tab, replyTimeout, page.StartScreencast().
-		WithFormat(page.ScreencastFormatJpeg).WithQuality(int64(b.cfg.Quality)).
-		WithMaxWidth(int64(b.cfg.Width)).WithMaxHeight(int64(b.cfg.Height)).WithEveryNthFrame(1))
+	return runWithin(context.Background(), b.tab, replyTimeout, func(tab context.Context) error {
+		return b.startScreencast(tab, b.cfg.Quality)
+	})
 }
 
 // StopCapture ends the screencast. An error means Chromium isn't answering and
@@ -358,7 +375,7 @@ func (b *Browser) StopCapture() error {
 	if b.tab == nil {
 		return nil
 	}
-	return runWithin(context.Background(), b.tab, replyTimeout, page.StopScreencast())
+	return runWithin(context.Background(), b.tab, replyTimeout, stopScreencast)
 }
 
 // Latest is the newest frame, nil before the first.
