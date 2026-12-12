@@ -38,6 +38,11 @@ type Browser struct {
 	frames atomic.Int64           // frames received since StartCapture
 }
 
+const (
+	openTimeout  = 60 * time.Second // launching Chromium, or (re)loading the page
+	replyTimeout = 5 * time.Second  // a DevTools command Chromium answers at once
+)
+
 func NewBrowser(cfg Config) *Browser { return &Browser{cfg: cfg} }
 
 // Open launches Chromium and loads the page.
@@ -68,29 +73,37 @@ func (b *Browser) Open(ctx context.Context) error {
 	if b.cfg.Chrome != "" {
 		opts = append(opts, chromedp.ExecPath(b.cfg.Chrome))
 	}
-	allocCtx, cancel := chromedp.NewExecAllocator(context.Background(), opts...)
+	root, kill := context.WithCancel(context.Background())
+	allocCtx, cancel := chromedp.NewExecAllocator(root, opts...)
 	tab, cancelTab := chromedp.NewContext(allocCtx, chromedp.WithErrorf(func(format string, a ...any) {
 		if !strings.Contains(format, "could not unmarshal event") {
 			slog.Warn(fmt.Sprintf(format, a...))
 		}
 	}))
-	all := func() { cancelTab(); cancel() }
+	all := func() { kill(); cancelTab(); cancel() }
 	chromedp.ListenTarget(tab, b.onEvent(tab))
-	loadCtx, done := context.WithTimeout(ctx, 60*time.Second)
+	// The first Run ties Chromium's life to the context it's given, so it can't
+	// have a deadline of its own: running out of time kills Chromium instead,
+	// which fails whatever step is waiting on it.
+	loadCtx, done := context.WithTimeout(ctx, openTimeout)
 	defer done()
+	inTime := context.AfterFunc(loadCtx, kill)
 	err := chromedp.Run(tab,
 		emulation.SetDeviceMetricsOverride(int64(b.cfg.Width), int64(b.cfg.Height), 1, false),
 		chromedp.Navigate(b.cfg.URL),
 		chromedp.WaitReady("body"),
 	)
 	if err == nil {
-		err = waitCtx(loadCtx, tab)
-	}
-	if err == nil {
 		err = b.fitViewport(tab)
 	}
 	if err == nil {
 		err = b.fitFrames(tab)
+	}
+	if !inTime() { // before done, which would set it off
+		err = loadCtx.Err()
+	}
+	if err == nil {
+		err = tab.Err()
 	}
 	if err != nil {
 		all()
@@ -219,14 +232,14 @@ func (b *Browser) sampleFrame(tab context.Context) (w, h int, err error) {
 	return 0, 0, errors.New("no frame arrived")
 }
 
-// waitCtx lets a load that chromedp.Run finished early still respect ctx.
-func waitCtx(ctx, tab context.Context) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-		return tab.Err()
-	}
+// runWithin runs actions on an open tab, giving up after limit or when ctx
+// ends. Chromium sometimes never answers a command, and chromedp.Run alone
+// would wait for it forever.
+func runWithin(ctx, tab context.Context, limit time.Duration, actions ...chromedp.Action) error {
+	runCtx, cancel := context.WithTimeout(tab, limit)
+	defer cancel()
+	defer context.AfterFunc(ctx, cancel)()
+	return chromedp.Run(runCtx, actions...)
 }
 
 func (b *Browser) onEvent(tab context.Context) func(any) {
@@ -307,13 +320,8 @@ func (b *Browser) Wake(ctx context.Context) error {
 	b.frozen = false
 	if asleep := time.Since(b.sleptAt); asleep > b.cfg.Reload {
 		slog.Info("page was asleep a while: reloading", "asleep", asleep.Round(time.Second))
-		loadCtx, done := context.WithTimeout(ctx, 60*time.Second)
-		defer done()
-		if err := chromedp.Run(b.tab, chromedp.Reload(), chromedp.WaitReady("body")); err != nil {
+		if err := runWithin(ctx, b.tab, openTimeout, chromedp.Reload(), chromedp.WaitReady("body")); err != nil {
 			return fmt.Errorf("reload: %w", err)
-		}
-		if err := waitCtx(loadCtx, b.tab); err != nil {
-			return err
 		}
 	}
 	return nil
@@ -337,18 +345,20 @@ func (b *Browser) StartCapture() error {
 	}
 	b.frames.Store(0)
 	b.latest.Store(nil)
-	return chromedp.Run(b.tab, page.StartScreencast().
+	return runWithin(context.Background(), b.tab, replyTimeout, page.StartScreencast().
 		WithFormat(page.ScreencastFormatJpeg).WithQuality(int64(b.cfg.Quality)).
 		WithMaxWidth(int64(b.cfg.Width)).WithMaxHeight(int64(b.cfg.Height)).WithEveryNthFrame(1))
 }
 
+// StopCapture ends the screencast. An error means Chromium isn't answering and
+// should be closed.
 func (b *Browser) StopCapture() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.tab == nil {
 		return nil
 	}
-	return chromedp.Run(b.tab, page.StopScreencast())
+	return runWithin(context.Background(), b.tab, replyTimeout, page.StopScreencast())
 }
 
 // Latest is the newest frame, nil before the first.

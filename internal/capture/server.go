@@ -83,9 +83,16 @@ func (s *Server) reap() {
 }
 
 func (s *Server) stopLocked() {
-	_ = s.browser.StopCapture()
+	stopErr := s.browser.StopCapture()
 	s.enc.Stop()
 	s.enc = nil
+	if stopErr != nil {
+		// A browser that stopped answering won't recover by being frozen and
+		// woken: the next viewer gets a new one.
+		slog.Warn("the browser isn't answering: closing it", "err", stopErr)
+		s.browser.Close()
+		return
+	}
 	if s.cfg.Warm {
 		if err := s.browser.Freeze(); err != nil {
 			slog.Warn("freezing the page", "err", err)
@@ -138,8 +145,15 @@ func (s *Server) ensure(ctx context.Context) (*Encoder, error) {
 	return e, err
 }
 
-func (s *Server) start(ctx context.Context) (*Encoder, error) {
+// start wakes or opens the page and starts the encoder. If any of it fails the
+// browser is closed, so the next try starts from a new one.
+func (s *Server) start(ctx context.Context) (_ *Encoder, err error) {
 	t0 := time.Now()
+	defer func() {
+		if err != nil {
+			s.browser.Close()
+		}
+	}()
 	if !s.browser.Alive() {
 		if err := s.browser.Open(ctx); err != nil {
 			return nil, err
@@ -152,7 +166,6 @@ func (s *Server) start(ctx context.Context) (*Encoder, error) {
 	}
 	e, err := StartEncoder(ctx, s.cfg, filepath.Join(s.cfg.Dir, "hls"), s.browser.Latest)
 	if err != nil {
-		_ = s.browser.StopCapture()
 		return nil, err
 	}
 	slog.Info("someone's watching: encoding", "took", time.Since(t0).Round(time.Millisecond))

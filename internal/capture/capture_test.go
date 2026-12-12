@@ -1,6 +1,9 @@
 package capture
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -107,4 +110,64 @@ func TestStopAndResumeTree(t *testing.T) {
 		}
 	}
 	_ = syscall.Kill(cmd.Process.Pid, syscall.SIGKILL)
+}
+
+// A Chromium that stops answering mustn't hang the server: it's closed, the
+// health check still answers, and the next viewer gets a new one.
+func TestUnresponsiveBrowser(t *testing.T) {
+	var chrome string
+	for _, name := range []string{os.Getenv("CAPTURE_CHROME"), "google-chrome", "chromium", "chromium-browser"} {
+		if p, err := exec.LookPath(name); err == nil {
+			chrome = p
+			break
+		}
+	}
+	if chrome == "" {
+		t.Skip("no Chromium")
+	}
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<body>hello</body>"))
+	}))
+	defer web.Close()
+	// "true" stands in for ffmpeg: it exits at once, so reap stops the stream.
+	s := NewServer(Config{URL: web.URL, Width: 640, Height: 480, FPS: 10, Quality: 75, Warm: true,
+		Idle: time.Minute, Reload: time.Minute, Chrome: chrome, FFmpeg: "true", Dir: t.TempDir()})
+	defer s.browser.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	enc, err := s.start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-enc.exited
+	s.enc = enc
+
+	pid, err := s.browser.pidLocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stopTree(pid); err != nil {
+		t.Fatal(err)
+	}
+	reaped := make(chan struct{})
+	go func() { s.reap(); close(reaped) }()
+	select {
+	case <-reaped:
+	case <-time.After(replyTimeout + 15*time.Second):
+		_ = contTree(pid)
+		t.Fatal("stopping the stream hung on a browser that doesn't answer")
+	}
+	if s.browser.Alive() {
+		t.Error("the unresponsive browser was kept")
+	}
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/health", nil))
+	if !strings.Contains(rec.Body.String(), `"idle"`) {
+		t.Errorf("health = %s", rec.Body)
+	}
+	if enc, err = s.start(ctx); err != nil {
+		t.Fatal("the next viewer:", err)
+	}
+	enc.Stop()
 }
