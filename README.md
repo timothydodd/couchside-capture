@@ -93,7 +93,10 @@ CAPTURE_URL=https://example.com CAPTURE_CHROME=/usr/bin/google-chrome ./capture
 ```
 
 Tests: `go test ./...`. The release workflow publishes a multi-arch image on a
-`v*` tag.
+`v*` tag. Both that and every push to `main` (`drydock.yml`) also go to Drydock,
+the home release server and registry (`registry.dodd.rocks`, LAN only), as
+`couchside-capture:<version>` and `couchside-capture:latest`; those jobs run on
+the self-hosted `drydock` runner in the home cluster.
 
 ## License
 

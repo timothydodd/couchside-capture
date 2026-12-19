@@ -49,3 +49,41 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # Drydock (Tim's home release server and registry, registry.dodd.rocks): the
+  # image as couchside-capture:<version> and a release with notes. Runs on the
+  # self-hosted `drydock` runner in the home cluster, which can reach it.
+  drydock:
+    needs: image
+    runs-on: drydock
+    permissions:
+      contents: read
+      packages: read
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # checkout leaves the tag lightweight; fetch it again for its message.
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body -q .body > notes.md 2>/dev/null || true
+          if ! grep -q '[^[:space:]]' notes.md && [ "$(git cat-file -t "$TAG")" = tag ]; then
+            git tag -l --format='%(contents)' "$TAG" > notes.md
+          fi
+          if ! grep -q '[^[:space:]]' notes.md; then
+            prev=$(git describe --tags --abbrev=0 --match 'v*' "$TAG^" 2>/dev/null || true)
+            git log --pretty='- %s' "${prev:+$prev..}$TAG" > notes.md
+          fi
+      - name: image
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: drydock-copy-image "ghcr.io/${GITHUB_REPOSITORY}:${TAG#v}" couchside-capture "${TAG#v}"
+      - name: release
+        run: |
+          pre=""; case "$TAG" in *-*) pre="--prerelease" ;; esac
+          drydock-release couchside-capture "$TAG" --notes-file notes.md $pre
